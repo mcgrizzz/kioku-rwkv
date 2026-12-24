@@ -66,6 +66,7 @@ def apply() -> None:
     _patch_profile_saving()
     _patch_ui_scale()
     _patch_bar_heights()
+    _patch_review_bar_height()
     _patch_review_menu()
     _patch_browser_columns()
     _patch_full_screen()
@@ -472,6 +473,23 @@ def _patch_bar_heights() -> None:
         original_animate(self, height)
 
     BottomWebView.animate_height = animate_height
+
+
+def _patch_review_bar_height() -> None:
+    """Anki measures the bottom bar when the review screen opens. The
+    FSRS-7/RWKV fork puts Show Answer in it only once the card is drawn, so
+    it measured an empty bar: on a phone, where the Edit and More buttons
+    are hidden too, it stayed 1 px tall (plus the home indicator's padding),
+    without its buttons. Measure it again when they are in."""
+    import aqt
+    from aqt import gui_hooks
+
+    def refit(_card) -> None:  # type: ignore[no-untyped-def]
+        bar = aqt.mw.bottomWeb
+        if not bar.hidden:  # Preferences > Hide bottom bar during review
+            bar.adjustHeightToFit()
+
+    gui_hooks.reviewer_did_show_question.append(refit)
 
 
 def _patch_review_menu() -> None:
