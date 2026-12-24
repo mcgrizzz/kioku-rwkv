@@ -27,17 +27,20 @@ from typing import Any
 
 from PyQt6 import sip
 from PyQt6.QtCore import QEvent, QMargins, QObject, QPointF, QRect, QRectF, QSignalBlocker, QSize, Qt, QTimer
-from PyQt6.QtGui import QGuiApplication, QPainter, QPen, QPolygonF
+from PyQt6.QtGui import QGuiApplication, QPainter, QPen, QPolygonF, QTextLayout
 from PyQt6.QtWidgets import (
     QApplication,
+    QAbstractButton,
     QAbstractItemView,
     QAbstractScrollArea,
     QBoxLayout,
     QAbstractSpinBox,
+    QCheckBox,
     QComboBox,
     QDialog,
     QDialogButtonBox,
     QFrame,
+    QGridLayout,
     QHBoxLayout,
     QLayout,
     QLabel,
@@ -45,12 +48,14 @@ from PyQt6.QtWidgets import (
     QMenu,
     QMessageBox,
     QPushButton,
+    QRadioButton,
     QScrollArea,
     QScroller,
     QScrollerProperties,
     QSizePolicy,
     QTabBar,
     QTabWidget,
+    QVBoxLayout,
     QWidget,
 )
 
@@ -254,6 +259,8 @@ def _fit_children(w: QWidget, avail: QRect) -> None:
     for child in [w] + w.findChildren(QWidget):
         if child.minimumWidth() > narrow:
             child.setMinimumWidth(0)
+        if isinstance(child, QLabel) and child.minimumWidth() < child.minimumSizeHint().width():
+            child.setMinimumWidth(0)  # Export: 100 px, less than its text in some languages
         if child.minimumHeight() > avail.height():
             child.setMinimumHeight(0)
         if isinstance(child, QTabWidget):
@@ -263,6 +270,8 @@ def _fit_children(w: QWidget, avail: QRect) -> None:
                 QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon
             )
             child.setMinimumContentsLength(8)
+            # Qt keeps the minimum it had for its longest entry
+            child.setMinimumWidth(child.sizeHint().width())
         elif (
             isinstance(child, QDialogButtonBox)
             and child.orientation() == Qt.Orientation.Horizontal
@@ -282,10 +291,104 @@ def _fit_children(w: QWidget, avail: QRect) -> None:
             and child.sizeHint().width() > narrow * 0.6
         ):
             child.setWordWrap(True)
+        elif isinstance(child, (QCheckBox, QRadioButton)):
+            _wrap_button_text(child, _room(child, w))
+        policy = child.sizePolicy()
+        if (
+            policy.verticalPolicy() == QSizePolicy.Policy.Fixed
+            and child.layout() is not None
+            and child.hasHeightForWidth()
+        ):
+            # keeps the height its text needs at a desktop's width
+            # (Preferences > Third-Party Services): cut off when it wraps
+            policy.setVerticalPolicy(QSizePolicy.Policy.Minimum)
+            child.setSizePolicy(policy)
+    if isinstance(w, QDialog) and not isinstance(w, QMessageBox):
+        _stack_wide_rows(w)
     layout = w.layout()
     if layout is not None and layout.totalMinimumSize().width() > narrow:
         # still too wide: let the window be narrower than its layout wants
         layout.setSizeConstraint(QLayout.SizeConstraint.SetNoConstraint)
+
+
+def _room(item: QObject, top: QWidget) -> int:
+    """About how wide a widget or layout in window top can be on the screen:
+    what the margins of the layouts and widgets around it leave."""
+    room = _available().width()
+    while item is not top and item is not None:
+        parent = item.parent()
+        if isinstance(item, QWidget) and isinstance(parent, QWidget) and parent.layout() is not None:
+            parent = parent.layout()
+        item = parent
+        if item is not None:
+            margins = item.contentsMargins()  # type: ignore[attr-defined]
+            room -= margins.left() + margins.right()
+    return room
+
+
+WRAPPED_TEXT = "kiokuWrappedText"
+
+
+def _wrap_button_text(button: QAbstractButton, room: int) -> None:
+    """Qt never wraps a check box's text, but shows line breaks in it. A long
+    one ("Show fuzz delta next to answer button intervals") made its whole
+    page wider than the screen."""
+    text = button.text()
+    original, wrapped = button.property(WRAPPED_TEXT) or (text, text)
+    if text == wrapped:
+        text = original
+    metrics = button.fontMetrics()
+    beside = button.sizeHint().width() - metrics.size(0, button.text()).width()
+    lines = QTextLayout(text, button.font())
+    lines.beginLayout()
+    utf16 = text.encode("utf-16-le")  # what Qt counts in
+    parts = []
+    while (line := lines.createLine()).isValid():
+        line.setLineWidth(max(1, room - beside))
+        start = 2 * line.textStart()
+        parts.append(utf16[start : start + 2 * line.textLength()].decode("utf-16-le").rstrip())
+    lines.endLayout()
+    wrapped = "\n".join(parts)
+    if wrapped != button.text():
+        button.setText(wrapped)
+    button.setProperty(WRAPPED_TEXT, (text, wrapped))
+
+
+def _stack_wide_rows(w: QDialog) -> None:
+    """Rows too wide for the screen get their labels wrapped or, if that
+    isn't enough, go under each other (a label above its field). Innermost
+    first, as that makes the rows around them narrower."""
+
+    def depth(obj: QObject | None) -> int:
+        return 0 if obj is None else 1 + depth(obj.parent())
+
+    for layout in sorted(w.findChildren(QLayout), key=depth, reverse=True):
+        room = _room(layout, w)
+        layout.invalidate()
+        if layout.totalMinimumSize().width() <= room:
+            continue
+        for i in range(layout.count()):
+            label = layout.itemAt(i).widget()
+            if isinstance(label, QLabel):
+                label.setWordWrap(True)
+        layout.invalidate()
+        if layout.totalMinimumSize().width() <= room:
+            continue
+        if isinstance(layout, QGridLayout):
+            _stack_grid(layout)
+        elif isinstance(layout, QBoxLayout):
+            layout.setDirection(QBoxLayout.Direction.TopToBottom)
+
+
+def _stack_grid(grid: QGridLayout) -> None:
+    """All cells in one column: a label above its field."""
+    cells = []
+    while grid.count():
+        row, column, _rows, _columns = grid.getItemPosition(0)
+        cells.append((row, column, grid.takeAt(0)))
+    cells.sort(key=lambda cell: cell[:2])
+    for index, (_row, _column, item) in enumerate(cells):
+        grid.addItem(item, index, 0)
 
 
 TAB_STRIP = "kiokuTabStrip"
@@ -382,6 +485,18 @@ def _fit_tabs(tabs: QTabWidget, narrow: int) -> None:
 SCROLL_PAGE = "kiokuScrollPage"
 
 
+def _drag_scroll_area(name: str, contents: QWidget) -> QScrollArea:
+    scroll = QScrollArea()
+    scroll.setObjectName(name)
+    scroll.setWidgetResizable(True)
+    scroll.setFrameShape(QFrame.Shape.NoFrame)
+    for policy in (scroll.setHorizontalScrollBarPolicy, scroll.setVerticalScrollBarPolicy):
+        policy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+    scroll.setWidget(contents)
+    QScroller.grabGesture(scroll.viewport(), QScroller.ScrollerGestureType.LeftMouseButtonGesture)
+    return scroll
+
+
 def _scroll_pages(tabs: QTabWidget) -> None:
     """Tab pages are laid out for a desktop's height: on a phone in
     landscape, or with a larger user interface size, Qt squeezed their
@@ -393,20 +508,46 @@ def _scroll_pages(tabs: QTabWidget) -> None:
         page = tabs.widget(i)
         if isinstance(page, QAbstractScrollArea) or page.objectName() == SCROLL_PAGE:
             continue
-        scroll = QScrollArea()
-        scroll.setObjectName(SCROLL_PAGE)
-        scroll.setWidgetResizable(True)
-        scroll.setFrameShape(QFrame.Shape.NoFrame)
-        for policy in (scroll.setHorizontalScrollBarPolicy, scroll.setVerticalScrollBarPolicy):
-            policy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         icon, text, visible = tabs.tabIcon(i), tabs.tabText(i), tabs.isTabVisible(i)
         tabs.removeTab(i)
-        scroll.setWidget(page)
-        tabs.insertTab(i, scroll, icon, text)
+        tabs.insertTab(i, _drag_scroll_area(SCROLL_PAGE, page), icon, text)
         tabs.setTabVisible(i, visible)
-        QScroller.grabGesture(scroll.viewport(), QScroller.ScrollerGestureType.LeftMouseButtonGesture)
     tabs.setCurrentIndex(current)
     del blocker
+
+
+SCROLL_BODY = "kiokuScrollBody"
+
+
+def _scroll_dialog(w: QDialog, avail: QRect) -> None:
+    """A dialog laid out for a desktop's height that doesn't fit the screen
+    (Filtered Deck in landscape, the RWKV fork's research invitation) had
+    its rows squeezed onto each other or its buttons below the screen. Its
+    contents scroll instead, above the buttons. Not with a web view inside:
+    a native one isn't clipped to the scroll area."""
+    layout = w.layout()
+    if layout is None or any(_is_web_view(child) for child in w.findChildren(QWidget)):
+        return
+    height = max(layout.minimumSize().height(), layout.minimumHeightForWidth(avail.width()))
+    if height <= avail.height() - BAR_HEIGHT:
+        return
+    focus = w.focusWidget()
+    margins = layout.contentsMargins()
+    buttons = layout.itemAt(layout.count() - 1).widget() if isinstance(layout, QBoxLayout) else None
+    body = QWidget()
+    body.setLayout(layout)  # takes it off the dialog
+    scroll = _drag_scroll_area(SCROLL_BODY, body)
+    scroll.setFocusPolicy(Qt.FocusPolicy.NoFocus)  # else first in line for it
+    outer = QVBoxLayout(w)
+    outer.setContentsMargins(0, 0, 0, 0)
+    outer.addWidget(scroll)
+    if isinstance(buttons, QDialogButtonBox):
+        row = QVBoxLayout()
+        row.setContentsMargins(margins.left(), 0, margins.right(), margins.bottom())
+        row.addWidget(buttons)
+        outer.addLayout(row)
+    if focus is not None:
+        focus.setFocus()  # moving it took the focus
 
 
 def _is_small_dialog(w: QWidget, avail: QRect) -> bool:
@@ -816,6 +957,10 @@ class WindowManager(QObject):
         elif kind == QEvent.Type.Resize and obj.isWindow():
             if obj.property(OWN_MARGINS) is not None:
                 self._layout(obj)
+                avail = _available()
+                if obj.width() < avail.width() or obj.height() < avail.height():
+                    # it resized itself (adjustSize)
+                    QTimer.singleShot(0, lambda w=obj: self._adopt(w))
             border = self._border(obj)
             if border is not None:
                 border.place()
@@ -903,6 +1048,8 @@ class WindowManager(QObject):
         if bar is not None:
             bar.setHidden(_option(w, HIDE_TITLE_BAR))
         w.setMinimumSize(0, 0)
+        if isinstance(w, QDialog) and not opted:
+            _scroll_dialog(w, avail)
         _fill(w, avail)
         self._layout(w)
 
