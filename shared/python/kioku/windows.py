@@ -47,6 +47,7 @@ from PyQt6.QtWidgets import (
     QLineEdit,
     QMenu,
     QMessageBox,
+    QPlainTextEdit,
     QPushButton,
     QRadioButton,
     QScrollArea,
@@ -257,6 +258,10 @@ def _fit_children(w: QWidget, avail: QRect) -> None:
     labels. Relax those so the window fits the phone."""
     narrow = avail.width()
     for child in [w] + w.findChildren(QWidget):
+        if isinstance(child, QPlainTextEdit) and child.minimumWidth() > narrow - 32:
+            # the progress window's log, as wide as its lines
+            child.setMinimumWidth(0)
+            child.setLineWrapMode(QPlainTextEdit.LineWrapMode.WidgetWidth)
         if child.minimumWidth() > narrow:
             child.setMinimumWidth(0)
         if isinstance(child, QLabel) and child.minimumWidth() < child.minimumSizeHint().width():
@@ -557,6 +562,8 @@ def _is_small_dialog(w: QWidget, avail: QRect) -> bool:
     use of the space, so dialogs with those still fill the screen."""
     if sip.isdeleted(w) or not isinstance(w, QDialog) or w.findChild(QDialogButtonBox) is None:
         return False
+    if type(w).__name__ == "ProgressDialog":
+        return True  # also with the FSRS optimizer's log in it
     for child in w.findChildren(QWidget):
         if (isinstance(child, QAbstractScrollArea) and not isinstance(child, TabStrip)) or any(
             c.__name__ == "QWebEngineView" for c in type(child).__mro__
@@ -964,6 +971,9 @@ class WindowManager(QObject):
             border = self._border(obj)
             if border is not None:
                 border.place()
+                QTimer.singleShot(0, lambda w=obj: self._grow_card(w))
+        elif kind == QEvent.Type.LayoutRequest and obj.isWindow():
+            self._grow_card(obj)
         elif kind == QEvent.Type.Show and _is_web_view(obj):
             # a web view an edge-to-edge window shows later
             window = obj.window()
@@ -1107,6 +1117,32 @@ class WindowManager(QObject):
     def _add_border(self, w: QWidget) -> None:
         if self._border(w) is None:
             PopupBorder(w)
+
+    def _grow_card(self, w: QWidget) -> None:
+        """A card's contents changed while it is open. The progress window
+        opens with a short text ("Building RWKV state cache...") and gets
+        longer ones, a log and more bars later: they ran past the screen's
+        edge, Cancel with them. It only grows, as its texts change several
+        times a second. Fitted only when something doesn't fit: that asks
+        for a new layout itself, so it would never stop."""
+        if sip.isdeleted(w) or not w.isVisible() or self._border(w) is None:
+            return
+        layout = w.layout()
+        # one that fills the screen since a rotation keeps its border
+        if isinstance(w, QMessageBox) or layout is None or w.property(OWN_MARGINS) is not None:
+            return
+        avail = _available()
+        layout.activate()  # makes w as large as its contents' minimum
+        if (
+            w.width() > avail.width()
+            or w.height() > avail.height()
+            or _card_size(w, avail).height() > w.height()
+        ):
+            _fit_children(w, avail)
+            w.setMinimumSize(0, 0)
+            _scroll_dialog(w, avail)
+        largest = avail.size() - QSize(2 * CARD_MARGIN, 2 * CARD_MARGIN)
+        _center(w, _card_size(w, avail).expandedTo(w.size()).boundedTo(largest), avail)
 
     @staticmethod
     def _fit_message_box(box: QMessageBox, avail: QRect) -> None:
